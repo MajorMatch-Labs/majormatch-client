@@ -31,6 +31,11 @@ import { SseStreamController } from "@/modules/advisor/services/sseStreamControl
 import { SseConnectionStatus } from "@/modules/advisor/types/sseTypes";
 import { MarkdownMessage } from "@/modules/advisor/components/MarkdownMessage";
 import { ApiService } from "@/services/api";
+import {
+  detectVkuProgramSlug,
+  getPendingCurriculumQuestion,
+  getSelectedVkuProgramSlug,
+} from "@/modules/advisor/services/curriculumChatContext";
 
 interface Message {
   role: "user" | "assistant";
@@ -47,11 +52,17 @@ interface ChatSession {
 export const StreamingChatBox: React.FC = () => {
   const { selectedMajor, profile, riasecAnswers, selectedCareerTags } = useProfileStore();
   const { user } = useAuthStore();
-  const studentId = user?.studentId || profile?.student_id || "23IT196";
-  const studentName = user?.name || profile?.full_name || "Đặng Long Nhật";
+  const studentId = user?.studentId || profile?.student_id || "";
+  const studentName = user?.name || profile?.full_name || "bạn";
   const displayName = studentName.trim().split(" ").slice(-1)[0] || "Nhật";
   const avatarLetter = displayName.charAt(0).toUpperCase();
-  const targetMajor = selectedMajor?.major_name || "Kỹ thuật Đám mây & Vận hành Hệ thống";
+  const targetMajor = selectedMajor?.major_name || "chưa chọn";
+  const idCohort = studentId.match(/^(\d{2})[A-Z]{2,4}\d+$/i)?.[1];
+  const accountCohort = user?.cohort?.match(/^K?(\d{2,4})$/i)?.[1];
+  const cohortDigits = idCohort || accountCohort;
+  const curriculumCohortYear = cohortDigits
+    ? (cohortDigits.length === 2 ? 2000 + Number(cohortDigits) : Number(cohortDigits))
+    : undefined;
 
   const [currentSessionId, setCurrentSessionId] = useState<string>("default");
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -63,6 +74,7 @@ export const StreamingChatBox: React.FC = () => {
       content: `Xin chào **${displayName}**! Tôi là Trợ lý Cố vấn Học tập AI của hệ thống MajorMatch. Tôi sẵn sàng giải đáp chi tiết về chuyên ngành **${targetMajor}**, phương pháp ôn tập môn tiên quyết hoặc định hướng làm đồ án thực chiến. Bạn muốn tìm hiểu nội dung nào?`,
     },
   ]);
+  const [curriculumProgramSlug, setCurriculumProgramSlug] = useState<string | undefined>();
   const [input, setInput] = useState("");
   const [streamStatus, setStreamStatus] = useState<SseConnectionStatus>("idle");
   const [userScrolledUp, setUserScrolledUp] = useState(false);
@@ -102,6 +114,7 @@ export const StreamingChatBox: React.FC = () => {
     setIsLoadingHistory(true);
     setInput("");
     setSessions([]);
+    setCurriculumProgramSlug(undefined);
     setMessages([]);
     currentAssistantTextRef.current = "";
 
@@ -126,6 +139,7 @@ export const StreamingChatBox: React.FC = () => {
       if (!isCurrent()) return;
       if (history && history.length > 0) {
         setMessages(history);
+        setCurriculumProgramSlug(getSelectedVkuProgramSlug(history));
       } else {
         setMessages([
           {
@@ -133,6 +147,7 @@ export const StreamingChatBox: React.FC = () => {
             content: `Xin chào **${displayName}**! Tôi là Trợ lý Cố vấn Học tập AI của hệ thống MajorMatch. Tôi sẵn sàng giải đáp chi tiết về chuyên ngành **${targetMajor}**, phương pháp ôn tập môn tiên quyết hoặc định hướng làm đồ án thực chiến. Bạn muốn tìm hiểu nội dung nào?`,
           },
         ]);
+        setCurriculumProgramSlug(undefined);
       }
     }).catch(() => {
       if (isCurrent()) setStreamStatus("error");
@@ -155,6 +170,7 @@ export const StreamingChatBox: React.FC = () => {
   const createNewSession = () => {
     const newSid = `session-${Date.now().toString(36)}`;
     setCurrentSessionId(newSid);
+    setCurriculumProgramSlug(undefined);
     setMessages([
       {
         role: "assistant",
@@ -195,6 +211,12 @@ export const StreamingChatBox: React.FC = () => {
     const requestedContext = contextKey;
     const requestId = ++activeRequestRef.current;
     const isCurrent = () => activeRequestRef.current === requestId && contextKeyRef.current === requestedContext && controllerRef.current === controller;
+    const pendingCurriculumQuestion = getPendingCurriculumQuestion(messages);
+    const programFromReply = pendingCurriculumQuestion ? detectVkuProgramSlug(query) : undefined;
+    const clarificationQuestion = programFromReply ? pendingCurriculumQuestion : undefined;
+    const programFromMessage = detectVkuProgramSlug(query);
+    const requestProgramSlug = programFromReply || programFromMessage || curriculumProgramSlug;
+    if (programFromReply || programFromMessage) setCurriculumProgramSlug(requestProgramSlug);
 
     setInput("");
     setUserScrolledUp(false);
@@ -215,13 +237,16 @@ export const StreamingChatBox: React.FC = () => {
       endpoint,
       {
         message: query,
-        student_id: studentId,
+        student_id: studentId || undefined,
         session_id: currentSessionId,
-        target_major: targetMajor,
-        gpa: profile?.cumulative_gpa ?? 2.89,
-        context_skills: {
-          mastered: profile?.detected_skills || [],
-          missing: selectedMajor?.skill_gap?.missing_skills || [],
+        curriculum_cohort_year: curriculumCohortYear,
+        curriculum_program_slug: requestProgramSlug,
+        clarification_question: clarificationQuestion,
+        major_focus: targetMajor,
+        missing_skills: selectedMajor?.skill_gap?.missing_skills || [],
+        context: {
+          target_major: targetMajor,
+          missing_skills: selectedMajor?.skill_gap?.missing_skills || [],
         },
       },
       {
@@ -273,8 +298,8 @@ export const StreamingChatBox: React.FC = () => {
   const starterCards = [
     {
       title: "Ôn tập môn tiên quyết",
-      desc: "Cần chuẩn bị kiến thức toán và lập trình gì cho môn Machine Learning (CS402)?",
-      prompt: "Cần chuẩn bị kiến thức gì cho môn Machine Learning (CS402)?",
+      desc: "Cần chuẩn bị kiến thức nền nào trước khi học Machine Learning?",
+      prompt: "Cần chuẩn bị kiến thức nền nào trước khi học Machine Learning?",
       icon: BookOpen,
       color: "from-blue-500/20 to-indigo-500/20 text-blue-600 dark:text-blue-400",
     },
@@ -302,10 +327,10 @@ export const StreamingChatBox: React.FC = () => {
   ];
 
   const samplePrompts = [
-    "Cần chuẩn bị kiến thức gì cho môn CS402?",
-    "Lộ trình chứng chỉ AWS cho sinh viên VKU?",
+    "Cần chuẩn bị kiến thức gì trước khi học Machine Learning?",
+    "Lộ trình chứng chỉ AWS trước khi đi thực tập?",
     "Xây dựng đồ án Microservices như thế nào?",
-    "Cách cải thiện GPA từ 2.89 lên 3.2?",
+    "Dựa trên hồ sơ hiện có, tôi nên cải thiện kết quả học tập thế nào?",
   ];
 
   return (
