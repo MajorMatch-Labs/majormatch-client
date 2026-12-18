@@ -28,13 +28,21 @@ import {
 import { useProfileStore } from "@/stores/useProfileStore";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { SseStreamController } from "@/modules/advisor/services/sseStreamController";
-import { SseConnectionStatus } from "@/modules/advisor/types/sseTypes";
+import { ChatModelId, ChatModelStatus, ChatProgress, SseConnectionStatus } from "@/modules/advisor/types/sseTypes";
 import { MarkdownMessage } from "@/modules/advisor/components/MarkdownMessage";
 import { ApiService } from "@/services/api";
+import {
+  detectVkuProgramSlug,
+  getPendingCurriculumQuestion,
+  getSelectedVkuProgramSlug,
+} from "@/modules/advisor/services/curriculumChatContext";
 
 interface Message {
   role: "user" | "assistant";
   content: string;
+  requestId?: number;
+  progress?: ChatProgress[];
+  elapsedMs?: number;
 }
 
 interface ChatSession {
@@ -44,14 +52,27 @@ interface ChatSession {
   updated_at: string;
 }
 
+const CHAT_MODEL_LABELS: Record<ChatModelId, string> = {
+  "qwen-base": "Qwen 2.5 7B gốc",
+  "qwen-vku-qlora": "Qwen 2.5 7B fine-tune VKU",
+  "qwen-vku-qlora-v2": "Qwen 2.5 7B fine-tune VKU v2",
+};
+const elapsedSecondsFormatter = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 1 });
+
 export const StreamingChatBox: React.FC = () => {
   const { selectedMajor, profile, riasecAnswers, selectedCareerTags } = useProfileStore();
-  const { user } = useAuthStore();
-  const studentId = user?.studentId || profile?.student_id || "23IT196";
-  const studentName = user?.name || profile?.full_name || "Đặng Long Nhật";
+  const { user, openAuthModal } = useAuthStore();
+  const studentId = user?.role === "admin" ? "" : user?.studentId || "";
+  const studentName = user?.name || profile?.full_name || "bạn";
   const displayName = studentName.trim().split(" ").slice(-1)[0] || "Nhật";
   const avatarLetter = displayName.charAt(0).toUpperCase();
-  const targetMajor = selectedMajor?.major_name || "Kỹ thuật Đám mây & Vận hành Hệ thống";
+  const targetMajor = selectedMajor?.major_name || "chưa chọn";
+  const idCohort = studentId.match(/^(\d{2})[A-Z]{2,4}\d+$/i)?.[1];
+  const accountCohort = user?.cohort?.match(/^K?(\d{2,4})$/i)?.[1];
+  const cohortDigits = idCohort || accountCohort;
+  const curriculumCohortYear = cohortDigits
+    ? (cohortDigits.length === 2 ? 2000 + Number(cohortDigits) : Number(cohortDigits))
+    : undefined;
 
   const [currentSessionId, setCurrentSessionId] = useState<string>("default");
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -63,10 +84,12 @@ export const StreamingChatBox: React.FC = () => {
       content: `Xin chào **${displayName}**! Tôi là Trợ lý Cố vấn Học tập AI của hệ thống MajorMatch. Tôi sẵn sàng giải đáp chi tiết về chuyên ngành **${targetMajor}**, phương pháp ôn tập môn tiên quyết hoặc định hướng làm đồ án thực chiến. Bạn muốn tìm hiểu nội dung nào?`,
     },
   ]);
+  const [curriculumProgramSlug, setCurriculumProgramSlug] = useState<string | undefined>();
   const [input, setInput] = useState("");
   const [streamStatus, setStreamStatus] = useState<SseConnectionStatus>("idle");
   const [userScrolledUp, setUserScrolledUp] = useState(false);
-  const [isHpcOnline, setIsHpcOnline] = useState<boolean | null>(null);
+  const [modelId, setModelId] = useState<ChatModelId>("qwen-base");
+  const [modelCatalog, setModelCatalog] = useState<ChatModelStatus[] | null>(null);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
 
   // Include evidence as well as the visible major/session in callback ownership.
@@ -83,8 +106,47 @@ export const StreamingChatBox: React.FC = () => {
   const currentAssistantTextRef = useRef<string>("");
 
   const isStreaming = streamStatus === "connecting" || streamStatus === "streaming";
+  const isModelAvailable = modelCatalog?.some((model) => model.id === modelId && model.available);
+
+  useEffect(() => {
+    if (!studentId) { setModelCatalog(null); return; }
+    const controller = new AbortController();
+    const checkModels = async () => {
+      try {
+        const response = await fetch("/api/v1/chat/models", {
+          cache: "no-store",
+          signal: controller.signal,
+          headers: ApiService.sessionHeaders(),
+        });
+        if (response.status === 401 || response.status === 403) {
+          if (!controller.signal.aborted) setModelCatalog([]);
+          return;
+        }
+        if (!response.ok) throw new Error("Không kiểm tra được model");
+        const models: ChatModelStatus[] = await response.json();
+        if (!controller.signal.aborted) setModelCatalog(models);
+      } catch {
+        if (controller.signal.aborted) return;
+        // Older deployments only report Ollama through the health endpoint.
+        const { private_compute_node: node } = await ApiService.checkHealth();
+        if (!controller.signal.aborted) {
+          setModelCatalog((previous) => [
+            { id: "qwen-base", available: node?.status !== "offline" && node?.ollama_status === "online" },
+            ...(previous ?? []).filter((model) => model.id !== "qwen-base").map((model) => ({ ...model, available: false })),
+          ]);
+        }
+      }
+    };
+    void checkModels();
+    const interval = setInterval(() => void checkModels(), 15000);
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [studentId]);
 
   const loadSessions = useCallback(() => {
+    if (!studentId) return;
     const requestedContext = contextKeyRef.current;
     const requestedController = controllerRef.current;
     ApiService.getChatSessions(studentId).then((sess) => {
@@ -102,30 +164,18 @@ export const StreamingChatBox: React.FC = () => {
     setIsLoadingHistory(true);
     setInput("");
     setSessions([]);
+    setCurriculumProgramSlug(undefined);
     setMessages([]);
     currentAssistantTextRef.current = "";
 
-    const checkNodeStatus = () => {
-      ApiService.checkHealth()
-        .then((h) => {
-          if (isCurrent()) {
-            const node = h?.private_compute_node;
-            setIsHpcOnline(node?.status !== "offline" && node?.ollama_status === "online");
-          }
-        })
-        .catch(() => {
-          if (isCurrent()) setIsHpcOnline(false);
-        });
-    };
-
-    checkNodeStatus();
     loadSessions();
-    const intervalId = setInterval(checkNodeStatus, 15000);
 
-    ApiService.getChatHistory(studentId, currentSessionId).then((history) => {
+    const historyRequest = studentId ? ApiService.getChatHistory(studentId, currentSessionId) : Promise.resolve([]);
+    historyRequest.then((history) => {
       if (!isCurrent()) return;
       if (history && history.length > 0) {
         setMessages(history);
+        setCurriculumProgramSlug(getSelectedVkuProgramSlug(history));
       } else {
         setMessages([
           {
@@ -133,6 +183,7 @@ export const StreamingChatBox: React.FC = () => {
             content: `Xin chào **${displayName}**! Tôi là Trợ lý Cố vấn Học tập AI của hệ thống MajorMatch. Tôi sẵn sàng giải đáp chi tiết về chuyên ngành **${targetMajor}**, phương pháp ôn tập môn tiên quyết hoặc định hướng làm đồ án thực chiến. Bạn muốn tìm hiểu nội dung nào?`,
           },
         ]);
+        setCurriculumProgramSlug(undefined);
       }
     }).catch(() => {
       if (isCurrent()) setStreamStatus("error");
@@ -142,7 +193,6 @@ export const StreamingChatBox: React.FC = () => {
 
     return () => {
       isMounted = false;
-      clearInterval(intervalId);
       controller.abort();
       if (controllerRef.current === controller) controllerRef.current = null;
     };
@@ -155,6 +205,7 @@ export const StreamingChatBox: React.FC = () => {
   const createNewSession = () => {
     const newSid = `session-${Date.now().toString(36)}`;
     setCurrentSessionId(newSid);
+    setCurriculumProgramSlug(undefined);
     setMessages([
       {
         role: "assistant",
@@ -189,23 +240,30 @@ export const StreamingChatBox: React.FC = () => {
 
   const handleSend = async (textToSend?: string) => {
     const query = (textToSend || input).trim();
-    if (!query || isStreaming || isLoadingHistory) return;
+    if (!studentId) { openAuthModal("login"); return; }
+    if (!query || isStreaming || isLoadingHistory || !isModelAvailable) return;
     const controller = controllerRef.current;
     if (!controller) return;
+    const startedAt = performance.now();
     const requestedContext = contextKey;
     const requestId = ++activeRequestRef.current;
     const isCurrent = () => activeRequestRef.current === requestId && contextKeyRef.current === requestedContext && controllerRef.current === controller;
+    const pendingCurriculumQuestion = getPendingCurriculumQuestion(messages);
+    const programFromReply = pendingCurriculumQuestion ? detectVkuProgramSlug(query) : undefined;
+    const cohortReply = /^(?:khóa\s*|k\s*)?(?:20)?\d{2}$/iu.test(query);
+    const clarificationQuestion = programFromReply || cohortReply ? pendingCurriculumQuestion : undefined;
+    const programFromMessage = detectVkuProgramSlug(query);
+    const requestProgramSlug = programFromReply || programFromMessage || curriculumProgramSlug;
+    if (programFromReply || programFromMessage) setCurriculumProgramSlug(requestProgramSlug);
 
     setInput("");
     setUserScrolledUp(false);
     const userMsg: Message = { role: "user", content: query };
-    setMessages((prev) => [...prev, userMsg]);
+    setMessages((prev) => [...prev, userMsg, { role: "assistant", content: "", requestId }]);
 
     // Lưu tin nhắn người dùng vào CSDL
-    ApiService.saveChatMessage(studentId, "user", query, currentSessionId);
+    if (studentId) ApiService.saveChatMessage(studentId, "user", query, currentSessionId);
 
-    // Tạo tin nhắn trợ lý nhận stream
-    setMessages((prev) => [...prev, { role: "assistant", content: "" }]);
     currentAssistantTextRef.current = "";
 
     const apiBaseUrl = typeof window !== "undefined" ? "" : (process.env.NEXT_PUBLIC_API_URL || "");
@@ -215,37 +273,50 @@ export const StreamingChatBox: React.FC = () => {
       endpoint,
       {
         message: query,
-        student_id: studentId,
+        model_id: modelId,
+        target_major_id: selectedMajor?.major_id,
+        student_id: studentId || undefined,
         session_id: currentSessionId,
-        target_major: targetMajor,
-        gpa: profile?.cumulative_gpa ?? 2.89,
-        context_skills: {
-          mastered: profile?.detected_skills || [],
-          missing: selectedMajor?.skill_gap?.missing_skills || [],
+        curriculum_cohort_year: curriculumCohortYear,
+        curriculum_program_slug: requestProgramSlug,
+        clarification_question: clarificationQuestion,
+        major_focus: targetMajor,
+        missing_skills: selectedMajor?.skill_gap?.missing_skills || [],
+        context: {
+          target_major: targetMajor,
+          missing_skills: selectedMajor?.skill_gap?.missing_skills || [],
         },
       },
       {
+        headers: ApiService.sessionHeaders(),
         onToken: (token) => {
           if (!isCurrent()) return;
+          const firstToken = !currentAssistantTextRef.current;
           currentAssistantTextRef.current += token;
-          setMessages((prev) => {
-            if (prev.length === 0) return prev;
-            const next = [...prev];
-            const lastIdx = next.length - 1;
-            if (next[lastIdx]?.role === "assistant") {
-              next[lastIdx] = {
-                ...next[lastIdx],
-                content: next[lastIdx].content + token,
-              };
-            }
-            return next;
-          });
+          setMessages((prev) => prev.map((msg) => msg.requestId === requestId ? {
+            ...msg,
+            content: msg.content + token,
+            progress: firstToken
+              ? [...(msg.progress ?? []), { phase: "receiving", label: "Đang hiển thị câu trả lời…" }].slice(-10)
+              : msg.progress,
+          } : msg));
         },
         onStatusChange: (status) => { if (isCurrent()) setStreamStatus(status); },
+        onProgress: (progress) => {
+          if (!isCurrent()) return;
+          setMessages((prev) => prev.map((msg) =>
+            msg.requestId === requestId && msg.progress?.at(-1)?.label !== progress.label
+              ? { ...msg, progress: [...(msg.progress ?? []), progress].slice(-10) }
+              : msg
+          ));
+        },
         onComplete: () => {
           if (!isCurrent()) return;
           setStreamStatus("completed");
-          if (currentAssistantTextRef.current) {
+          if (!currentAssistantTextRef.current.trim()) return;
+          const elapsedMs = performance.now() - startedAt;
+          setMessages((prev) => prev.map((msg) => msg.requestId === requestId ? { ...msg, elapsedMs } : msg));
+          if (studentId) {
             ApiService.saveChatMessage(studentId, "assistant", currentAssistantTextRef.current, currentSessionId);
             loadSessions();
           }
@@ -273,8 +344,8 @@ export const StreamingChatBox: React.FC = () => {
   const starterCards = [
     {
       title: "Ôn tập môn tiên quyết",
-      desc: "Cần chuẩn bị kiến thức toán và lập trình gì cho môn Machine Learning (CS402)?",
-      prompt: "Cần chuẩn bị kiến thức gì cho môn Machine Learning (CS402)?",
+      desc: "Cần chuẩn bị kiến thức nền nào trước khi học Machine Learning?",
+      prompt: "Cần chuẩn bị kiến thức nền nào trước khi học Machine Learning?",
       icon: BookOpen,
       color: "from-blue-500/20 to-indigo-500/20 text-blue-600 dark:text-blue-400",
     },
@@ -302,10 +373,10 @@ export const StreamingChatBox: React.FC = () => {
   ];
 
   const samplePrompts = [
-    "Cần chuẩn bị kiến thức gì cho môn CS402?",
-    "Lộ trình chứng chỉ AWS cho sinh viên VKU?",
+    "Cần chuẩn bị kiến thức gì trước khi học Machine Learning?",
+    "Lộ trình chứng chỉ AWS trước khi đi thực tập?",
     "Xây dựng đồ án Microservices như thế nào?",
-    "Cách cải thiện GPA từ 2.89 lên 3.2?",
+    "Dựa trên hồ sơ hiện có, tôi nên cải thiện kết quả học tập thế nào?",
   ];
 
   return (
@@ -403,7 +474,7 @@ export const StreamingChatBox: React.FC = () => {
       {/* 2. MAIN CHAT STAGE (GEMINI / CHATGPT CENTER STAGE) */}
       <main className="flex-1 flex flex-col h-full min-w-0 relative bg-gradient-to-b from-transparent via-slate-50/20 to-slate-100/40 dark:via-slate-900/10 dark:to-slate-950/20">
         {/* Top Header Bar */}
-        <header className="h-14 px-4 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between shrink-0 bg-white/60 dark:bg-slate-900/40 backdrop-blur-sm">
+        <header className="min-h-14 px-4 py-1 border-b border-slate-200 dark:border-slate-800/80 flex flex-wrap gap-x-4 items-center justify-between shrink-0 bg-white dark:bg-slate-900">
           <div className="flex items-center gap-2.5">
             <button
               onClick={() => setIsSidebarOpen(!isSidebarOpen)}
@@ -421,36 +492,41 @@ export const StreamingChatBox: React.FC = () => {
               <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
                 MajorMatch AI
               </span>
-              <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                {isHpcOnline ? "Qwen 2.5 7B" : "Cố vấn học tập"}
-              </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 text-sm text-slate-700 dark:text-slate-200">
+              <label htmlFor="advisor-chat-model">Model</label>
+              <select
+                id="advisor-chat-model"
+                value={modelId}
+                onChange={(event) => setModelId(event.target.value as ChatModelId)}
+                disabled={isStreaming || modelCatalog === null}
+                className="min-h-11 min-w-0 max-w-full rounded-lg border border-slate-300 bg-white px-2 text-sm text-slate-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 disabled:opacity-70 dark:border-slate-600 dark:bg-slate-800 dark:text-white"
+              >
+                <option value="qwen-base">{CHAT_MODEL_LABELS["qwen-base"]}</option>
+                {(modelId === "qwen-vku-qlora" || modelCatalog?.some((model) => model.id === "qwen-vku-qlora")) && (
+                  <option value="qwen-vku-qlora">{CHAT_MODEL_LABELS["qwen-vku-qlora"]}</option>
+                )}
+                {(modelId === "qwen-vku-qlora-v2" || modelCatalog?.some((model) => model.id === "qwen-vku-qlora-v2" && model.available)) && (
+                  <option value="qwen-vku-qlora-v2">{CHAT_MODEL_LABELS["qwen-vku-qlora-v2"]}</option>
+                )}
+              </select>
+            </div>
             {/* HPC Status Badge */}
             <div
               aria-live="polite"
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-medium border ${
-                isHpcOnline
+                isModelAvailable
                   ? "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300"
                   : "bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300"
               }`}
             >
               <Cpu className="w-3 h-3" />
-              <span>{isHpcOnline === null ? "Đang kiểm tra AI" : isHpcOnline ? "AI đang sẵn sàng" : "AI chưa sẵn sàng"}</span>
+              <span>{!studentId ? "Cần đăng nhập" : modelCatalog === null ? "Đang kiểm tra model" : isModelAvailable ? "Sẵn sàng" : "Model chưa sẵn sàng"}</span>
             </div>
 
-            {streamStatus === "streaming" && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/30 animate-pulse">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> Trả lời lời...
-              </span>
-            )}
-            {streamStatus === "connecting" && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-500/10 dark:text-indigo-300 dark:border-indigo-500/30">
-                <Loader2 className="w-3 h-3 animate-spin" /> Kết nối...
-              </span>
-            )}
           </div>
         </header>
 
@@ -512,46 +588,75 @@ export const StreamingChatBox: React.FC = () => {
 
           {/* Danh sách tin nhắn hội thoại */}
           <div className="max-w-3xl mx-auto space-y-4">
-            {messages.map((msg, idx) => (
-              <div
-                key={idx}
-                className={`flex items-start gap-3 ${
-                  msg.role === "user" ? "justify-end" : "justify-start"
-                }`}
-              >
-                {msg.role === "assistant" && (
-                  <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-cyan-500 text-white flex items-center justify-center shrink-0 shadow-xs mt-0.5">
-                    <Bot className="w-4 h-4" />
-                  </div>
-                )}
-
+            {messages.map((msg, idx) => {
+              const isCurrentAnswer = msg.role === "assistant" && isStreaming && msg.requestId === activeRequestRef.current;
+              const details = msg.progress ?? [];
+              const hasElapsedTime = msg.elapsedMs !== undefined;
+              return (
                 <div
-                  className={`rounded-2xl px-4 sm:px-5 py-3 text-xs leading-relaxed max-w-[85%] ${
-                    msg.role === "user"
-                      ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/20 rounded-tr-xs"
-                      : "bg-white dark:bg-slate-900/90 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800/80 shadow-xs rounded-tl-xs"
+                  key={idx}
+                  className={`flex items-start gap-3 ${
+                    msg.role === "user" ? "justify-end" : "justify-start"
                   }`}
                 >
-                  {msg.content ? (
-                    msg.role === "assistant" ? (
-                      <MarkdownMessage content={msg.content} />
-                    ) : (
-                      <span className="whitespace-pre-wrap">{msg.content}</span>
-                    )
-                  ) : (
-                    isStreaming ? <span className="inline-flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-medium">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" /> Đang tổng hợp tri thức...
-                    </span> : <span className="text-slate-500">Chưa có nội dung phản hồi.</span>
+                  {msg.role === "assistant" && (
+                    <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-cyan-500 text-white flex items-center justify-center shrink-0 shadow-xs mt-0.5">
+                      <Bot className="w-4 h-4" />
+                    </div>
+                  )}
+
+                  <div className={`flex max-w-[85%] flex-col items-start ${hasElapsedTime ? "min-w-[min(18rem,85%)]" : "min-w-0"}`}>
+                    <div
+                      className={`max-w-full break-words rounded-2xl px-4 sm:px-5 py-3 text-xs leading-relaxed ${
+                        msg.role === "user"
+                          ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/20 rounded-tr-xs"
+                          : "bg-white dark:bg-slate-900/90 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800/80 shadow-xs rounded-tl-xs"
+                      }`}
+                    >
+                      {isCurrentAnswer && (
+                        <p role="status" className={`flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200 ${msg.content ? "mb-2" : ""}`}>
+                          <Loader2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600 motion-reduce:animate-none dark:text-indigo-400" />
+                          {details.at(-1)?.label ?? (streamStatus === "connecting" ? "Đang kết nối tới trợ lý…" : "Đã kết nối. Đang chờ model…")}
+                        </p>
+                      )}
+                      {msg.content ? (
+                        msg.role === "assistant" ? (
+                          <MarkdownMessage content={msg.content} isStreaming={isCurrentAnswer} />
+                        ) : (
+                          <span className="whitespace-pre-wrap">{msg.content}</span>
+                        )
+                      ) : !isCurrentAnswer && (
+                        <span className="text-slate-500">Chưa có nội dung phản hồi.</span>
+                      )}
+                    </div>
+                    {msg.role === "assistant" && details.length > 0 && (
+                      <details className="group w-full text-xs text-slate-600 dark:text-slate-300">
+                        <summary className="flex min-h-11 cursor-pointer list-none flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-lg px-2 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500">
+                          <span className="flex items-center gap-1">
+                            <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0 group-open:rotate-90" />
+                            Chi tiết các bước
+                          </span>
+                          {msg.elapsedMs !== undefined && (
+                            <span className="ml-auto tabular-nums">
+                              Đã xử lý trong {elapsedSecondsFormatter.format(msg.elapsedMs / 1000)} giây
+                            </span>
+                          )}
+                        </summary>
+                        <ol className="ml-2 max-h-40 list-decimal space-y-1 overflow-auto rounded-lg border border-slate-200 bg-slate-50 py-2 pl-7 pr-3 dark:border-slate-700 dark:bg-slate-900">
+                          {details.map(({ label }, index) => <li key={index}>{label}</li>)}
+                        </ol>
+                      </details>
+                    )}
+                  </div>
+
+                  {msg.role === "user" && (
+                    <div className="w-8 h-8 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                      {avatarLetter}
+                    </div>
                   )}
                 </div>
-
-                {msg.role === "user" && (
-                  <div className="w-8 h-8 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
-                    {avatarLetter}
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
             <div ref={messagesEndRef} />
           </div>
         </div>
@@ -579,7 +684,7 @@ export const StreamingChatBox: React.FC = () => {
                   <button
                     key={idx}
                     type="button"
-                    disabled={isStreaming}
+                    disabled={isStreaming || !isModelAvailable}
                     onClick={() => handleSend(p)}
                     className="text-[11px] whitespace-nowrap px-3 py-1 rounded-full bg-white/90 hover:bg-indigo-50 dark:bg-slate-800/90 dark:hover:bg-indigo-950/60 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-indigo-300 transition-colors shadow-2xs"
                   >
@@ -606,7 +711,11 @@ export const StreamingChatBox: React.FC = () => {
                 className="flex-1 bg-transparent text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none py-2"
               />
 
-              {isStreaming ? (
+              {!studentId ? (
+                <button type="button" onClick={() => openAuthModal("login")} className="min-h-11 shrink-0 px-3 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+                  Đăng nhập để chat
+                </button>
+              ) : isStreaming ? (
                 <button
                   type="button"
                   onClick={handleStop}
@@ -619,7 +728,7 @@ export const StreamingChatBox: React.FC = () => {
               ) : (
                 <button
                   type="submit"
-                  disabled={!input.trim() || isLoadingHistory}
+                  disabled={!input.trim() || isLoadingHistory || !isModelAvailable}
                   className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-30 disabled:hover:bg-indigo-600 text-white shadow-xs transition-all"
                   title="Gửi tin nhắn"
                 >

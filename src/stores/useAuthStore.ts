@@ -38,7 +38,8 @@ interface AuthState {
   }) => Promise<boolean>;
   loginDemoStudent: () => void;
   logout: () => void;
-  checkAuthSession: () => void;
+  updateUserDetails: (updates: Partial<Pick<StudentUser, "name" | "major" | "university" | "cohort">>) => void;
+  checkAuthSession: () => Promise<void>;
   clearError: () => void;
 }
 
@@ -60,7 +61,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       const cleanInput = studentIdOrEmail.trim();
       const res = await ApiService.login(cleanInput, password || "");
 
-      if (!res || !res.user) {
+      if (!res?.user || !res.token) {
         set({ error: "Tài khoản hoặc mật khẩu không chính xác" });
         return false;
       }
@@ -82,7 +83,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         isVerified: true,
       };
 
-      const token = res.token || `jwt_token_${Date.now()}`;
+      const token = res.token;
 
       if (typeof window !== "undefined") {
         try {
@@ -96,7 +97,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         profile: {
           student_id: user.studentId,
           full_name: user.name,
-          cumulative_gpa: 0,
+          cumulative_gpa: null,
           total_credits: 0,
           courses: [],
           detected_skills: [],
@@ -104,7 +105,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       });
 
       // 3. Tải và đồng bộ toàn bộ dữ liệu CSDL Cloud (Hồ sơ, RIASEC, Roadmap, Chat) của sinh viên
-      await useProfileStore.getState().loadAndSyncAllDataAction(user.studentId);
+      if (userRole === "student") await useProfileStore.getState().loadAndSyncAllDataAction(user.studentId);
 
       set({ user, token, isAuthenticated: true, isModalOpen: false, error: null });
       return true;
@@ -128,7 +129,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         cohort: payload.cohort?.trim() || "K23",
       });
 
-      if (!res || !res.user) {
+      if (!res?.user || !res.token) {
         set({ error: "Đăng ký thất bại. Vui lòng kiểm tra lại thông tin." });
         return false;
       }
@@ -147,7 +148,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         isVerified: true,
       };
 
-      const token = res.token || `jwt_token_${Date.now()}`;
+      const token = res.token;
 
       if (typeof window !== "undefined") {
         try {
@@ -160,7 +161,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         profile: {
           student_id: user.studentId,
           full_name: user.name,
-          cumulative_gpa: 0,
+          cumulative_gpa: null,
           total_credits: 0,
           courses: [],
           detected_skills: [],
@@ -183,9 +184,22 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ isModalOpen: true, activeTab: "login" });
   },
 
+  updateUserDetails: (updates) => set((state) => {
+    if (!state.user) return {};
+    const user = { ...state.user, ...updates };
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.setItem("majormatch_auth_user", JSON.stringify(user));
+      } catch (_) {}
+    }
+    return { user };
+  }),
+
   logout: () => {
     if (typeof window !== "undefined") {
       try {
+        const token = localStorage.getItem("majormatch_auth_token");
+        if (token?.startsWith("mm_student_v1.")) void ApiService.revokeStudentSession(token).catch(() => undefined);
         localStorage.removeItem("majormatch_auth_token");
         localStorage.removeItem("majormatch_auth_user");
         localStorage.removeItem("majormatch-profile-storage");
@@ -201,13 +215,29 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  checkAuthSession: () => {
+  checkAuthSession: async () => {
     if (typeof window === "undefined") return;
     try {
       const savedToken = localStorage.getItem("majormatch_auth_token");
       const savedUserStr = localStorage.getItem("majormatch_auth_user");
       if (savedToken && savedUserStr) {
         const user: StudentUser = JSON.parse(savedUserStr);
+        const verified = await ApiService.getMe(user.studentId);
+        if (localStorage.getItem("majormatch_auth_token") !== savedToken) return;
+        if (!verified || verified.student_id !== user.studentId) {
+          localStorage.removeItem("majormatch_auth_token");
+          localStorage.removeItem("majormatch_auth_user");
+          useProfileStore.getState().resetAll();
+          set({ user: null, token: null, isAuthenticated: false });
+          return;
+        }
+        user.name = verified.full_name || user.name;
+        user.email = verified.email || user.email;
+        user.university = verified.university || user.university;
+        user.major = verified.major || user.major;
+        user.cohort = verified.cohort || user.cohort;
+        user.role = verified.role;
+        localStorage.setItem("majormatch_auth_user", JSON.stringify(user));
         set({ user, token: savedToken, isAuthenticated: true });
 
         const currentProfile = useProfileStore.getState().profile;
@@ -216,14 +246,14 @@ export const useAuthStore = create<AuthState>((set) => ({
             profile: {
               student_id: user.studentId,
               full_name: user.name,
-              cumulative_gpa: 0,
+              cumulative_gpa: null,
               total_credits: 0,
               courses: [],
               detected_skills: [],
             },
           });
-          useProfileStore.getState().loadAndSyncAllDataAction(user.studentId);
         }
+        if (user.role !== "admin") void useProfileStore.getState().loadAndSyncAllDataAction(user.studentId);
       }
     } catch (_) {}
   },

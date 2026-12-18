@@ -7,6 +7,7 @@ import { Sparkles, MessageSquare, ArrowLeft, Loader2, GitBranch, RefreshCw, Chec
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { useRoadmapGenerationProgress } from "@/modules/advisor/hooks/useRoadmapGenerationProgress";
 
 export const dynamic = "force-dynamic";
 
@@ -21,12 +22,15 @@ export default function RoadmapPage() {
     analysisStudentId,
     profile,
     isGeneratingRoadmap,
+    generateRoadmapAction,
     loadSavedRoadmapAction,
     setSelectedMajor,
     hasHydrated,
   } = useProfileStore();
+  const roadmapProgress = useRoadmapGenerationProgress(isGeneratingRoadmap, user?.studentId);
 
   const [isInitialSyncing, setIsInitialSyncing] = useState(true);
+  const [roadmapError, setRoadmapError] = useState<string | null>(null);
 
   // Tự động kiểm tra và nạp lộ trình đã lưu trong CSDL
   useEffect(() => {
@@ -51,9 +55,14 @@ export default function RoadmapPage() {
     analysisResult?.top_recommendations ||
     (selectedMajor ? [selectedMajor] : []);
 
-  // Xác định chuyên ngành đang chọn
+  // Khôi phục item theo tag trước để các hướng cùng major_id vẫn là hai lựa chọn UI riêng.
+  const selectedRecommendation = selectedMajor
+    ? availableMajors.find((major) => major.career_tag_id && selectedMajor.career_tag_id
+      ? major.career_tag_id === selectedMajor.career_tag_id
+      : major.major_id === selectedMajor.major_id)
+    : null;
   const activeMajor =
-    selectedMajor ||
+    selectedRecommendation ||
     availableMajors[0] || {
       major_id: "DEVOPS_CLOUD",
       major_name: "Kỹ thuật Đám mây & Vận hành Hệ thống (DevOps/Cloud)",
@@ -64,6 +73,7 @@ export default function RoadmapPage() {
     };
 
   const activeMajorId = activeMajor.major_id;
+  const hasSharedProgram = new Set(availableMajors.map((major) => major.major_id)).size < availableMajors.length;
 
   // Tìm lộ trình tương ứng với chuyên ngành đang chọn
   const activeRoadmap =
@@ -76,8 +86,13 @@ export default function RoadmapPage() {
     activeRoadmap.semesters.length > 0
   );
 
-  const handleGenerateForActiveMajor = () => {
-    router.push("/result");
+  const handleGenerateForActiveMajor = async () => {
+    setRoadmapError(null);
+    try {
+      await generateRoadmapAction();
+    } catch (error) {
+      setRoadmapError(error instanceof Error ? error.message : "Chưa thể tạo lại lộ trình. Vui lòng thử lại.");
+    }
   };
 
   if (isInitialSyncing || !hasHydrated) {
@@ -123,16 +138,16 @@ export default function RoadmapPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {hasRoadmapGenerated && (
+      {hasRoadmapGenerated && (
             <button
               type="button"
               disabled={isGeneratingRoadmap}
               onClick={handleGenerateForActiveMajor}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 dark:bg-slate-900/60 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white text-xs font-medium shadow-sm transition-colors disabled:opacity-50"
-              title="Chọn học kỳ hiện tại trên trang kết quả trước khi tạo lại"
+              title="Tạo lại lộ trình cho chuyên ngành đang chọn"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingRoadmap ? "animate-spin" : ""}`} />
-              <span>Chọn học kỳ để tạo lại</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingRoadmap ? "animate-spin motion-reduce:animate-none" : ""}`} />
+              <span>{isGeneratingRoadmap ? "Đang tạo lộ trình..." : "Tạo lại lộ trình"}</span>
             </button>
           )}
           <Link
@@ -152,21 +167,29 @@ export default function RoadmapPage() {
         </div>
       </div>
 
+      {roadmapError && <p role="alert" className="-mt-5 text-sm text-rose-600 dark:text-rose-400">{roadmapError}</p>}
+
       {/* 2. Thanh Chuyển đổi Nhanh giữa Top 5 Chuyên ngành */}
       {availableMajors.length > 0 && (
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
             <span className="font-semibold uppercase tracking-wider text-[11px]">
-              Chuyên ngành mục tiêu ({availableMajors.length} ngành được gợi ý):
+              Hướng mục tiêu ({availableMajors.length} lĩnh vực được gợi ý):
             </span>
             <span className="text-[11px] text-slate-500">
               Nhấp vào ngành để chuyển đổi cây lộ trình tương ứng
             </span>
           </div>
+          {hasSharedProgram && <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">Các lĩnh vực cùng chương trình tham chiếu dùng chung benchmark và lộ trình theo chuyên ngành.</p>}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {availableMajors.map((major) => {
-              const isSelected = major.major_id === activeMajorId;
+              const recommendationId = major.career_tag_id
+                ? `${major.career_tag_id}:${major.major_id}`
+                : major.major_id;
+              const isSelected = major.career_tag_id && activeMajor.career_tag_id
+                ? major.career_tag_id === activeMajor.career_tag_id
+                : major.major_id === activeMajorId;
               const isGenerated = !!(
                 roadmapsByMajor?.[major.major_id]?.semesters?.length ||
                 (roadmap?.target_major_id === major.major_id && roadmap?.semesters?.length)
@@ -174,7 +197,7 @@ export default function RoadmapPage() {
 
               return (
                 <button
-                  key={major.major_id}
+                  key={recommendationId}
                   type="button"
                   onClick={() => setSelectedMajor(major)}
                   className={`p-3 rounded-xl text-left border transition-all duration-200 flex flex-col justify-between gap-2 ${
@@ -184,8 +207,11 @@ export default function RoadmapPage() {
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <span className="text-xs font-bold line-clamp-1">
-                      {major.major_name}
+                    <span className="min-w-0">
+                      <span className="block text-xs font-bold line-clamp-1">
+                        {major.career_tag_label || major.major_name}
+                      </span>
+                      {major.career_tag_label && <span className="mt-1 block text-[10px] text-slate-500 dark:text-slate-400 line-clamp-1">Nhóm nghề: {major.major_name}</span>}
                     </span>
                     <span className="text-xs font-mono font-extrabold text-indigo-600 dark:text-indigo-400 flex-shrink-0">
                       {major.match_percentage}%
@@ -217,10 +243,24 @@ export default function RoadmapPage() {
 
       {/* 3. Hiển thị Lộ trình (Đã tạo) HOẶC Trạng thái Chưa tạo (Chờ bấm nút) */}
       {hasRoadmapGenerated ? (
-        <MilestoneTree
-          semesters={activeRoadmap.semesters}
-          targetMajor={activeMajor.major_name}
-        />
+        <>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+            {activeRoadmap.roadmap_basis === "general_career" ? (
+              <span className="font-medium">Lộ trình nghề nghiệp do AI tạo · Không dựa trên CTĐT VKU</span>
+            ) : activeRoadmap.roadmap_basis === "vku_curriculum" ? (
+              <span>{activeRoadmap.curriculum_cohort_year ? `CTĐT VKU · Khóa ${activeRoadmap.curriculum_cohort_year}` : "CTĐT VKU"}</span>
+            ) : (
+              <span>Chưa xác định căn cứ của lộ trình</span>
+            )}
+            {activeRoadmap.roadmap_basis === "vku_curriculum" && !activeRoadmap.curriculum_sources?.length && <span>Chưa ghi nguồn chương trình</span>}
+            {(activeRoadmap.curriculum_sources ?? []).filter((source) => source.startsWith("https://")).map((source, index) => (
+              <a key={source} href={source} target="_blank" rel="noreferrer" className="text-indigo-700 underline dark:text-indigo-300">
+                {activeRoadmap.curriculum_sources?.length === 1 ? "Nguồn chương trình VKU" : `Nguồn chương trình VKU ${index + 1}`}
+              </a>
+            ))}
+          </div>
+          <MilestoneTree semesters={activeRoadmap.semesters} targetMajor={activeMajor.major_name} />
+        </>
       ) : (
         /* Trạng thái CHƯA TẠO LỘ TRÌNH cho ngành này */
         <div className="p-8 rounded-2xl glass-panel-glow border border-indigo-200 dark:border-indigo-500/30 text-center space-y-6">
@@ -239,6 +279,9 @@ export default function RoadmapPage() {
                   {activeMajor.match_percentage}%
                 </strong>
                 . Hãy kích hoạt mô hình AI để xây dựng kế hoạch bồi đắp các kỹ năng còn thiếu.
+              </p>
+              <p className="text-xs leading-5 text-slate-500 dark:text-slate-400 mt-2">
+                Khi chưa có CTĐT VKU đã rà soát phù hợp với hướng này, Qwen vẫn tạo lộ trình nghề nghiệp tổng quát và ghi rõ là không dựa trên chương trình VKU.
               </p>
             </div>
 
@@ -267,20 +310,25 @@ export default function RoadmapPage() {
               type="button"
               disabled={isGeneratingRoadmap}
               onClick={handleGenerateForActiveMajor}
-              className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-indigo-600/30 transition-all hover:scale-105 duration-150"
+              className="inline-flex max-w-full items-center justify-center gap-2 whitespace-normal px-6 py-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:cursor-wait disabled:opacity-70 disabled:hover:scale-100 text-white font-bold text-sm shadow-lg shadow-indigo-600/30 transition-all hover:scale-105 duration-150"
             >
               {isGeneratingRoadmap ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>AI đang phân rã kỹ năng và sinh 3 giai đoạn học tập...</span>
+                  <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  <span aria-live="polite" aria-atomic="true">{roadmapProgress.message}</span>
                 </>
               ) : (
                 <>
                   <Sparkles className="w-4 h-4" />
-                  <span>Chọn học kỳ để tạo lộ trình</span>
+                  <span>Tạo lộ trình học tập</span>
                 </>
               )}
             </button>
+            {isGeneratingRoadmap && roadmapProgress.elapsedSeconds > 0 && (
+              <p className="mt-2 text-center text-xs text-slate-500 dark:text-slate-400" aria-hidden="true">
+                Đã chờ {roadmapProgress.elapsedSeconds} giây
+              </p>
+            )}
           </div>
         </div>
       )}
